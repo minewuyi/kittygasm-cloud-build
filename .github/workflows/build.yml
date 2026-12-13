@@ -103,5 +103,5 @@ jobs:
         with:
           name: CNF-KittyGasm-amd-${{ steps.stage.outputs.sha }}
           path: dist/
-          retention-days: 14
+          retention-days: 1
           if-no-files-found: error
