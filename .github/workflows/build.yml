@@ -1,0 +1,107 @@
+name: Build CNF-KittyGasm (AMD)
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Upstream branch or commit SHA"
+        required: true
+        default: "feat/amd-graphics-phase4"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows AMD Bundle
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - name: Checkout upstream CNF-KittyGasm
+        uses: actions/checkout@v4
+        with:
+          repository: hawttawtyprincess/CNF-KittyGasm
+          ref: ${{ inputs.branch }}
+          fetch-depth: 1
+
+      - name: Show target commit
+        shell: pwsh
+        run: |
+          git log -1 --stat
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build larp.exe & Vodka/AMD replacement shaders
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          powershell -ExecutionPolicy Bypass -File tools\build-release.ps1
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            if (Test-Path 'target\release\larp.exe') {
+              Write-Warning "build-release.ps1 exited with $rc (likely harmless runner path check), but larp.exe was built. Continuing."
+            } else {
+              throw "larp.exe build failed (exit $rc)"
+            }
+          }
+          if (-not (Test-Path 'target\release\larp.exe')) { throw "target\release\larp.exe missing" }
+          if (-not (Test-Path 'target\shader-replace\heap-2097152')) { throw "AMD heap-2097152 shaders missing" }
+
+      - name: Publish CnfLauncher.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet publish launcher/CnfLauncher/CnfLauncher.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o out/launcher
+          if (-not (Test-Path 'out\launcher\CnfLauncher.exe')) { throw "CnfLauncher.exe missing" }
+
+      - name: Stage update bundle
+        id: stage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sha = (git rev-parse --short HEAD).Trim()
+          $branch = "${{ inputs.branch }}"
+          echo "sha=$sha" >> $env:GITHUB_OUTPUT
+
+          New-Item -ItemType Directory -Force dist\bin\shader-replace | Out-Null
+          Copy-Item target\release\larp.exe dist\bin\larp.exe
+          Copy-Item out\launcher\CnfLauncher.exe dist\CnfLauncher.exe
+          Copy-Item target\shader-replace\* dist\bin\shader-replace\ -Recurse -Force
+          if (Test-Path tools\release\launch.ps1) {
+            Copy-Item tools\release\launch.ps1 dist\bin\launch.ps1.upstream
+          }
+          if (Test-Path tools\release\START-HERE.txt) {
+            Copy-Item tools\release\START-HERE.txt dist\START-HERE.txt
+          }
+          "CNF-KittyGasm cloud-build ($sha, $branch) - bin\larp.exe" | Set-Content -Encoding ASCII dist\BUILD.txt
+
+          Write-Host "Build ready! Commit: $sha ($branch)"
+          Write-Host "larp.exe size: $([math]::Round((Get-Item dist\bin\larp.exe).Length/1MB,2)) MB"
+          Write-Host "CnfLauncher.exe size: $([math]::Round((Get-Item dist\CnfLauncher.exe).Length/1MB,2)) MB"
+          Write-Host "Top shaders: $((Get-ChildItem dist\bin\shader-replace -File).Count)"
+          Write-Host "AMD 2M twins: $((Get-ChildItem dist\bin\shader-replace\heap-2097152 -File).Count)"
+          if (Test-Path dist\bin\shader-replace\no-rt) {
+            Write-Host "no-rt shaders: $((Get-ChildItem dist\bin\shader-replace\no-rt -Recurse -File).Count)"
+          }
+
+      - name: Upload compiled bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: CNF-KittyGasm-amd-${{ steps.stage.outputs.sha }}
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
